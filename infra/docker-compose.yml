@@ -1,0 +1,104 @@
+# FinSight AI local stack.
+#   docker compose -f infra/docker-compose.yml up --build
+# LOCAL DEVELOPMENT ONLY: every published port binds 127.0.0.1 (see ports
+# below). Do not widen to 0.0.0.0 on an untrusted network — in production
+# these services sit behind a reverse proxy / cloud load balancer instead.
+# Langfuse is intentionally NOT a service yet — see docs/DECISIONS.md
+# (deferred to Stage 4 Prompt 14; Stages 1-3 use structured logs + llm_calls).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-finsight}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-finsight}
+      POSTGRES_DB: ${POSTGRES_DB:-finsight}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:v1.14.0
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    # No container healthcheck: the qdrant image ships no wget/curl/bash, so
+    # an in-container HTTP probe cannot pass (verified: /healthz answers
+    # fine from the host). The API does not contact Qdrant until Stage 2,
+    # so `api` depends on service_started for qdrant, not service_healthy.
+
+  api:
+    build:
+      context: ../apps/api
+      dockerfile: Dockerfile
+    environment:
+      FINSIGHT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-finsight}:${POSTGRES_PASSWORD:-finsight}@postgres:5432/${POSTGRES_DB:-finsight}
+      FINSIGHT_QDRANT_URL: http://qdrant:6333
+      FINSIGHT_UPLOAD_DIR: /srv/api/uploads
+      # Providers default to mock in app config; override here or via .env
+      # shell env to go live (e.g. FINSIGHT_LLM_PROVIDER=gemini + API key).
+      FINSIGHT_LLM_PROVIDER: ${FINSIGHT_LLM_PROVIDER:-mock}
+      FINSIGHT_GEMINI_API_KEY: ${FINSIGHT_GEMINI_API_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - upload-data:/srv/api/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  worker:
+    # Same image as api; different entrypoint. Prompt 3 turns the idle loop
+    # in worker.py into the real DB job queue consumer.
+    build:
+      context: ../apps/api
+      dockerfile: Dockerfile
+    command: ["python", "worker.py"]
+    environment:
+      FINSIGHT_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-finsight}:${POSTGRES_PASSWORD:-finsight}@postgres:5432/${POSTGRES_DB:-finsight}
+      FINSIGHT_QDRANT_URL: http://qdrant:6333
+      FINSIGHT_UPLOAD_DIR: /srv/api/uploads
+      FINSIGHT_LLM_PROVIDER: ${FINSIGHT_LLM_PROVIDER:-mock}
+      FINSIGHT_GEMINI_API_KEY: ${FINSIGHT_GEMINI_API_KEY:-}
+    volumes:
+      - upload-data:/srv/api/uploads
+    # Override the image's HTTP healthcheck (that probe targets the API's
+    # uvicorn server, which the worker never runs). Importing the entrypoint
+    # module is ONLY a liveness check on the entrypoint itself — it proves
+    # worker.py exists and imports cleanly. It is NOT a readiness check: it
+    # says nothing about PostgreSQL reachability or queue state. Real
+    # readiness is the worker's own probe, visible in its logs as
+    # worker_readiness events with db_ok / queue_state / pending_jobs
+    # (see apps/api/worker.py).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import worker"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ../apps/web
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - api
+
+volumes:
+  postgres-data:
+  qdrant-data:
+  upload-data:
